@@ -658,11 +658,13 @@ async def _cost_series(
             )
     # The standing charge is part of what the period cost, so it belongs in
     # the total even though it cannot be attributed to a consumption bucket.
-    sc_exc, sc_note, sc_source = shaping.sc_pence_for_period(sc_rows, period_from, period_to, pm)
+    sc_inc, sc_note, sc_source = shaping.sc_pence_inc_vat_for_period(
+        sc_rows, period_from, period_to, pm, fuel
+    )
     if sc_note:
         notes.append(sc_note)
     unit_cost_gbp = round(stats["total"], 2)
-    standing_charge_gbp = round(float(sc_exc) * 1.05 / 100, 2)
+    standing_charge_gbp = round(float(sc_inc) / 100, 2)
     total_gbp = round(unit_cost_gbp + standing_charge_gbp, 2)
     notes.append(
         "series and stats are unit cost only; total adds the standing charge. "
@@ -1419,19 +1421,24 @@ async def get_standing_charges(
         notes: list[str] = []
         all_charges: list[dict[str, Any]] = []
         for r in rows:
-            exc = shaping.sc_value_exc_vat(r)
+            exc = shaping.sc_value_exc_vat(r, fuel)
             if exc is None:
                 continue
             inc = r.get("value_inc_vat")
+            if inc is None:
+                vat = (
+                    shaping.vat_rate_at(fuel, shaping.parse_dt(r["valid_from"]))
+                    if r.get("valid_from")
+                    else shaping.vat_rate(fuel, datetime.now(_LONDON_TZ).date())
+                )
+                inc = exc * (1 + vat)
             all_charges.append(
                 {
                     "valid_from": r.get("valid_from"),
                     "valid_to": r.get("valid_to"),
                     "payment_method": r.get("payment_method"),
                     "value_exc_vat": round(float(exc), 4),
-                    "value_inc_vat": round(
-                        float(inc) if inc is not None else float(exc) * 1.05, 4
-                    ),
+                    "value_inc_vat": round(float(inc), 4),
                     "unit": "p/day",
                 }
             )
@@ -1553,14 +1560,19 @@ async def _fetch_tariff_pricing(
     return rates, sc_rows
 
 
-def _cost_pence(b: dict[str, Any]) -> dict[str, int]:
-    return {
+def _cost_pence(b: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "unit_cost": b["unit_cost_pence"],
         "standing_charge": b["standing_charge_pence"],
         "subtotal_ex_vat": b["subtotal_ex_vat_pence"],
-        "vat_5pct": b["vat_5pct_pence"],
+        "vat": b["vat_pence"],
+        # None when the rate changes inside the period; see vat_segments.
+        "vat_rate_pct": b["vat_rate_pct"],
         "total_inc_vat": b["total_inc_vat_pence"],
     }
+    if b.get("vat_segments"):
+        out["vat_segments"] = b["vat_segments"]
+    return out
 
 
 _GAS_UNIT_NOTE = (
@@ -1704,7 +1716,9 @@ async def calculate_cost(
     Prices half-hourly consumption against the tariff's unit rates and applies
     Octopus's billing rounding (spec §1.2): each interval's kWh rounded to 0.01
     (banker's rounding), priced at the exc-VAT rate, cost rounded to the penny;
-    the standing charge is added, then 5% VAT on top. Closer to the actual
+    the standing charge is added, then VAT on top at the rate for the supply
+    date (0% on domestic electricity 1 Oct 2026 - 31 Mar 2027, otherwise 5%).
+    Closer to the actual
     invoice than the unit="GBP" estimate of the consumption tools.
     """
     try:
@@ -1750,7 +1764,7 @@ async def calculate_cost(
 
         rates, sc_rows = await _fetch_tariff_pricing(product_code, tariff_code, period_from, period_to)
         pm = _norm_pm(payment_method) or s.default_payment_method
-        b = shaping.bill_cost(rows, rates, period_from, period_to, pm, sc_rows)
+        b = shaping.bill_cost(rows, rates, period_from, period_to, pm, sc_rows, fuel)
         if "error" in b:
             return b
 
@@ -1890,7 +1904,7 @@ async def compare_tariffs(
     """Price candidate tariffs against this account's actual consumption and rank them by cost.
 
     Each candidate is priced with the same billing-accurate method as
-    calculate_cost (billing rounding, standing charge, 5% VAT), so the totals
+    calculate_cost (billing rounding, standing charge, VAT at the statutory rate), so the totals
     are comparable to the invoice. The meter's current tariff is included as
     the baseline with ``delta_gbp_vs_baseline`` (negative = candidate is
     cheaper). Results are sorted cheapest first; candidates that can't be
@@ -1964,7 +1978,7 @@ async def compare_tariffs(
             # A tariff that only covers part of the period cannot be ranked
             # against one that covers all of it: the unpriced kWh would count
             # as free. A product launched mid-period would win every time.
-            b = shaping.bill_cost(rows, rates, period_from, period_to, pm, sc_rows)
+            b = shaping.bill_cost(rows, rates, period_from, period_to, pm, sc_rows, fuel)
             if "error" in b:
                 return {"error": b["error"], "message": b.get("message")}
             unpriced = b["unpriced_kwh"]

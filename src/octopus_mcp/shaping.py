@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import bisect
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -238,15 +238,61 @@ def tariff_path(fuel: str) -> str:
 # whole penny biases the total upwards by ~1% at typical domestic usage
 # (~10p per interval, so the fractional pence do not cancel). Only the period
 # totals are rounded -- unit cost to the penny, then the standing charge, then
-# 5% VAT on their sum. bill_cost() implements exactly that, in Decimal, so
-# totals line up with the invoice rather than with a rounding artefact.
+# VAT on their sum at the rate in force on the supply date. bill_cost()
+# implements exactly that, in Decimal, so totals line up with the invoice
+# rather than with a rounding artefact.
 
 _KWH_CENT = Decimal("0.01")
 _COST_PRECISION = Decimal("0.0001")  # pence; kept sub-penny until the total
 _ONE_PENCE = Decimal("1")
-_VAT_RATE = Decimal("0.05")
-_VAT_MULTIPLIER = Decimal("1.05")
 _SECONDS_PER_DAY = Decimal("86400")
+
+# --- VAT on domestic fuel and power --------------------------------------
+#
+# The reduced rate is 5%. Domestic *electricity* is zero-rated from
+# 1 Oct 2026 to 31 Mar 2027 inclusive (temporary relief; gas stays at 5%).
+# Periods are [start, end) on the UK-local supply date. When a relief is
+# extended or a new one announced, add it here -- nothing else changes.
+#
+# The rate comes from this calendar, not from the feed's inc/exc pair: when
+# the cut started Octopus restated its open-ended rate records in place, so a
+# standing charge valid from April 2026 now reads value_inc_vat ==
+# value_exc_vat even though April-September were billed at 5%. Inferring VAT
+# from the feed would underbill those months. Disagreements are reported in
+# the notes instead (see _feed_vat_note).
+_VAT_STANDARD = Decimal("0.05")
+_VAT_RELIEF: dict[str, list[tuple[date, date, Decimal]]] = {
+    "electricity": [(date(2026, 10, 1), date(2027, 4, 1), Decimal("0"))],
+    "gas": [],
+}
+_VAT_TOLERANCE = Decimal("0.0005")  # 0.05pp: published figures are rounded
+
+
+def vat_rate(fuel: str, day: date) -> Decimal:
+    """Domestic VAT rate for ``fuel`` supplied on UK-local ``day``."""
+    for start, end, rate in _VAT_RELIEF.get(fuel, []):
+        if start <= day < end:
+            return rate
+    return _VAT_STANDARD
+
+
+def vat_rate_at(fuel: str, when: datetime) -> Decimal:
+    """Domestic VAT rate for ``fuel`` supplied at instant ``when`` (aware)."""
+    return vat_rate(fuel, when.astimezone(LONDON).date())
+
+
+def _vat_segments(
+    fuel: str, lo: datetime, hi: datetime
+) -> list[tuple[datetime, datetime, Decimal]]:
+    """Split ``[lo, hi)`` where the VAT rate changes (at UK-local midnight)."""
+    cuts = set()
+    for start, end, _rate in _VAT_RELIEF.get(fuel, []):
+        for d in (start, end):
+            t = datetime.combine(d, time(0), tzinfo=LONDON).astimezone(timezone.utc)
+            if lo < t < hi:
+                cuts.add(t)
+    edges = [lo, *sorted(cuts), hi]
+    return [(a, b, vat_rate_at(fuel, a)) for a, b in zip(edges, edges[1:]) if a < b]
 
 
 def _dec(value: Any) -> Decimal:
@@ -327,17 +373,23 @@ def _billing_rate_at(
     return None, None
 
 
-def sc_value_exc_vat(row: dict[str, Any]) -> Decimal | None:
+def sc_value_exc_vat(row: dict[str, Any], fuel: str = "electricity") -> Decimal | None:
     """Ex-VAT pence/day from a standing-charge row.
 
     The REST endpoint returns ``value_exc_vat`` and ``value_inc_vat`` (never a
     bare ``value`` -- reading that key is what made every standing charge look
-    like zero). ``value`` is still accepted last, for older payloads.
+    like zero). ``value`` is still accepted last, for older payloads. An
+    inc-VAT-only row is backed out at the rate in force when it starts.
     """
     if row.get("value_exc_vat") is not None:
         return _dec(row["value_exc_vat"])
     if row.get("value_inc_vat") is not None:
-        return _dec(row["value_inc_vat"]) / _VAT_MULTIPLIER
+        rate = (
+            vat_rate_at(fuel, parse_dt(row["valid_from"]))
+            if row.get("valid_from")
+            else _VAT_STANDARD
+        )
+        return _dec(row["value_inc_vat"]) / (1 + rate)
     if row.get("value") is not None:
         return _dec(row["value"])
     return None
@@ -348,6 +400,7 @@ def sc_pence_for_period(
     period_from: str,
     period_to: str,
     pm: str | None = None,
+    fuel: str = "electricity",
 ) -> tuple[Decimal, str | None, str | None]:
     """Standing charge for ``[period_from, period_to)`` in **ex-VAT pence**.
 
@@ -365,7 +418,7 @@ def sc_pence_for_period(
     lo, hi = parse_dt(period_from), parse_dt(period_to)
     groups: dict[str, Decimal] = {}
     for row in sc_rows or []:
-        value = sc_value_exc_vat(row)
+        value = sc_value_exc_vat(row, fuel)
         if value is None:
             continue
         vf = parse_dt(row["valid_from"]) if row.get("valid_from") else lo
@@ -465,6 +518,66 @@ def rate_bands(kwh_by_rate: dict[Decimal, Decimal]) -> dict[str, Any] | None:
     }
 
 
+def sc_pence_inc_vat_for_period(
+    sc_rows: list[dict[str, Any]] | None,
+    period_from: str,
+    period_to: str,
+    pm: str | None = None,
+    fuel: str = "electricity",
+) -> tuple[Decimal, str | None, str | None]:
+    """Like ``sc_pence_for_period`` but inc VAT, at the rate for each supply date."""
+    total = Decimal("0")
+    note: str | None = None
+    source: str | None = None
+    for a, b, rate in _vat_segments(fuel, parse_dt(period_from), parse_dt(period_to)):
+        exc, n, src = sc_pence_for_period(sc_rows, a.isoformat(), b.isoformat(), pm, fuel)
+        total += exc * (1 + rate)
+        note = note or n
+        source = source or src
+    return total, note, source
+
+
+def _feed_vat_note(
+    fuel: str,
+    rows: list[dict[str, Any]],
+    lo: datetime,
+    hi: datetime,
+) -> str | None:
+    """Say so when the feed's inc/exc pair disagrees with the statutory rate.
+
+    Each row overlapping ``[lo, hi)`` is checked at the start of its overlap.
+    Known causes: Octopus restating open-ended records in place when a VAT
+    change starts (so months before it read as the new rate), and Tracker
+    standing charges published with inc == exc. The total always uses the
+    statutory rate; this only makes the disagreement visible.
+    """
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        exc, inc = row.get("value_exc_vat"), row.get("value_inc_vat")
+        if exc is None or inc is None or not row.get("valid_from"):
+            continue
+        exc_d = _dec(exc)
+        if exc_d <= 0:
+            continue
+        vf = parse_dt(row["valid_from"])
+        vt = parse_dt(row["valid_to"]) if row.get("valid_to") else hi
+        start = max(lo, vf)
+        if start >= min(hi, vt):
+            continue
+        statutory = vat_rate_at(fuel, start)
+        implied = _dec(inc) / exc_d - 1
+        if abs(implied - statutory) > _VAT_TOLERANCE:
+            seen.add((f"{float(implied) * 100:.1f}", f"{float(statutory) * 100:g}"))
+    if not seen:
+        return None
+    pairs = ", ".join(f"{i}% where {s}% applies" for i, s in sorted(seen))
+    return (
+        "Some published inc-VAT figures for this period imply a VAT rate that "
+        f"differs from the statutory one ({pairs}). The total uses the statutory "
+        "rate on each supply date, applied to the exc-VAT figures."
+    )
+
+
 def bill_cost(
     rows: list[dict[str, Any]],
     rates: list[dict[str, Any]],
@@ -472,13 +585,16 @@ def bill_cost(
     period_to: str,
     pm: str | None = None,
     sc_rows: list[dict[str, Any]] | None = None,
+    fuel: str = "electricity",
 ) -> dict[str, Any]:
     """Billing-accurate cost of ``rows`` priced at ``rates`` (spec §1.2).
 
     Per half-hour: consumption rounded to 0.01 kWh (half-even), priced at the
     exc-VAT unit rate, kept to 0.0001p. The period's unit cost is then rounded
-    to the penny, the standing charge added (also ex-VAT), and 5% VAT applied
-    to the sum.
+    to the penny, the standing charge added (also ex-VAT), and VAT applied
+    once to the sum at the domestic rate for ``fuel`` on the supply date
+    (see ``vat_rate``). A period that straddles a VAT change is split at the
+    change and each part is rounded and taxed on its own, as a bill would.
 
     Returns a breakdown dict (pence as ints, ``total_gbp`` rounded to 2 dp)
     plus ``unpriced_kwh``, ``sc_source`` and a ``notes`` list. Returns
@@ -495,6 +611,11 @@ def bill_cost(
             ),
         }
     starts_by_pm = {m: [e[0] for e in entries] for m, entries in methods.items()}
+
+    lo, hi = parse_dt(period_from), parse_dt(period_to)
+    segments = _vat_segments(fuel, lo, hi)
+    seg_starts = [s[0] for s in segments]
+    seg_unit_exact = [Decimal("0")] * len(segments)
 
     unit_pence_exact = Decimal("0")
     billed_kwh = Decimal("0")
@@ -517,9 +638,10 @@ def bill_cost(
         kwh_billed = _dec(kwh).quantize(_KWH_CENT, rounding=ROUND_HALF_EVEN)
         billed_kwh += kwh_billed
         kwh_by_rate[value] = kwh_by_rate.get(value, Decimal("0")) + kwh_billed
-        unit_pence_exact += (kwh_billed * value).quantize(
-            _COST_PRECISION, rounding=ROUND_HALF_EVEN
-        )
+        cost = (kwh_billed * value).quantize(_COST_PRECISION, rounding=ROUND_HALF_EVEN)
+        unit_pence_exact += cost
+        seg = max(0, bisect.bisect_right(seg_starts, when) - 1)
+        seg_unit_exact[seg] += cost
         priced_intervals += 1
     if rows and not priced_intervals:
         return {
@@ -527,13 +649,23 @@ def bill_cost(
             "message": "No consumption interval fell inside a rate's validity window.",
         }
 
-    sc_exact, sc_note, sc_source = sc_pence_for_period(sc_rows, period_from, period_to, pm)
-    if sc_note:
-        notes.append(sc_note)
+    sc_source: str | None = None
+    seg_sc_exact: list[Decimal] = []
+    for a, b, _rate in segments:
+        sc_exact, sc_note, src = sc_pence_for_period(
+            sc_rows, a.isoformat(), b.isoformat(), pm, fuel
+        )
+        seg_sc_exact.append(sc_exact)
+        if sc_note and sc_note not in notes:
+            notes.append(sc_note)
+        sc_source = sc_source or src
     if sc_source == "api":
         stale = sc_staleness_note(sc_rows, period_from)
         if stale:
             notes.append(stale)
+    feed_note = _feed_vat_note(fuel, list(rates) + list(sc_rows or []), lo, hi)
+    if feed_note:
+        notes.append(feed_note)
     if unpriced_kwh:
         notes.append(
             f"{round(unpriced_kwh, 3)} kWh had no matching rate and are "
@@ -551,11 +683,34 @@ def bill_cost(
                 "method was pinned; the highest rate was used (conservative)."
             )
 
-    unit_pence = int(unit_pence_exact.quantize(_ONE_PENCE, rounding=ROUND_HALF_EVEN))
-    sc_pence = int(sc_exact.quantize(_ONE_PENCE, rounding=ROUND_HALF_EVEN))
+    def pence(x: Decimal) -> int:
+        return int(x.quantize(_ONE_PENCE, rounding=ROUND_HALF_EVEN))
+
+    unit_pence = sc_pence = vat = 0
+    vat_segments: list[dict[str, Any]] = []
+    for (a, b, rate), u_exact, s_exact in zip(segments, seg_unit_exact, seg_sc_exact):
+        u, s = pence(u_exact), pence(s_exact)
+        v = pence(_dec(u + s) * rate)
+        unit_pence += u
+        sc_pence += s
+        vat += v
+        vat_segments.append(
+            {
+                "from": a.isoformat().replace("+00:00", "Z"),
+                "to": b.isoformat().replace("+00:00", "Z"),
+                "vat_rate_pct": float(rate * 100),
+                "subtotal_ex_vat_pence": u + s,
+                "vat_pence": v,
+            }
+        )
     subtotal = unit_pence + sc_pence
-    vat = int((_dec(subtotal) * _VAT_RATE).quantize(_ONE_PENCE, rounding=ROUND_HALF_EVEN))
     total = subtotal + vat
+    rates_used = {seg["vat_rate_pct"] for seg in vat_segments}
+    if len(vat_segments) > 1:
+        notes.append(
+            "The VAT rate changes during this period, so each part was rounded "
+            "and taxed at its own rate (see vat_segments)."
+        )
     return {
         "total_kwh": round(total_kwh, 3),
         "billed_kwh": float(billed_kwh),
@@ -566,7 +721,9 @@ def bill_cost(
         "unit_cost_pence": unit_pence,
         "standing_charge_pence": sc_pence,
         "subtotal_ex_vat_pence": subtotal,
-        "vat_5pct_pence": vat,
+        "vat_pence": vat,
+        "vat_rate_pct": rates_used.pop() if len(rates_used) == 1 else None,
+        "vat_segments": vat_segments if len(vat_segments) > 1 else None,
         "total_inc_vat_pence": total,
         "total_gbp": round(total / 100, 2),
         "sc_source": sc_source,

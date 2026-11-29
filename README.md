@@ -12,7 +12,7 @@ and gas in plain English:
 
 The server fetches half-hourly consumption, tariff rates and standing charges
 straight from Octopus's public API, and does the billing arithmetic itself —
-per-half-hour rounding, standing charge, 5% VAT — so a monthly total lands
+per-half-hour rounding, standing charge, VAT at the statutory rate — so a monthly total lands
 within a penny of the real bill.
 
 It is **strictly read-only**. There is no tool here that can change your
@@ -269,7 +269,7 @@ variables and a JSON config file.
 | `get_product` | One product's details plus its tariff codes and headline rates for your region (or one you name) |
 | `list_meter_points` | Discover MPANs/MPRNs, meters, region, and active tariffs |
 | `get_agreements` | Current + historical tariff agreements (gives `product_code`/`tariff_code`) |
-| `calculate_cost` | Invoice-accurate cost over a period as a pence breakdown: kWh rounded per half-hour, priced at the exc-VAT rate, standing charge added, 5% VAT on top. Reconciles to within a penny of a real monthly bill |
+| `calculate_cost` | Invoice-accurate cost over a period as a pence breakdown: kWh rounded per half-hour, priced at the exc-VAT rate, standing charge added, VAT on top at the statutory rate for each supply date. Reconciles to within a penny of a real monthly bill |
 | `compare_tariffs` | Prices candidate products against this account's actual consumption and ranks them cheapest-first, with `delta_gbp_vs_baseline` vs your current tariff (region resolved from the active tariff) |
 
 A typical flow: `list_meter_points` / `get_agreements` to find your MPAN and
@@ -549,8 +549,19 @@ bills like this, and `shaping.bill_cost` reproduces it exactly:
 3. The interval costs are summed and the total is rounded to the penny **once**.
 4. The standing charge for the period is added, still ex-VAT, weighted by each
    published charge's overlap with the period.
-5. **5% VAT is applied once, to the subtotal.** Not to the unit cost and the
-   standing charge separately, and never to a figure that already includes it.
+5. **VAT is applied once, to the subtotal**, at the domestic rate in force on
+   the supply date: 5% normally, **0% on electricity from 1 Oct 2026 to
+   31 Mar 2027** (gas stays at 5%). Never to the unit cost and the standing
+   charge separately, and never to a figure that already includes it. A period
+   that straddles a rate change is split at UK-local midnight and each part is
+   rounded and taxed on its own (`vat_segments`).
+
+   The rate comes from a calendar in `shaping._VAT_RELIEF`, not from the feed's
+   `value_inc_vat ÷ value_exc_vat`. When the zero rate started, Octopus edited
+   its open-ended rate records in place, so records starting before October now
+   read inc = exc even for months that were billed at 5%. Where the feed
+   disagrees with the calendar, the output says so in `notes`. When the relief
+   is extended or changed, update that one table.
 
 Rate matching walks validity windows, so a tariff whose rates change mid-period
 prices correctly on both sides of the change, and Agile's 48 daily slots are
