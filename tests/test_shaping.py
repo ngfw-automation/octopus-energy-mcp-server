@@ -102,8 +102,8 @@ def test_empty_rows():
 # --- bill_cost (spec §1.2) ---------------------------------------------------
 
 
-def _kwh_rows(values: list) -> list[dict]:
-    base = datetime.fromisoformat("2026-08-01T00:00:00+00:00")
+def _kwh_rows(values: list, start: str = "2026-08-01T00:00:00Z") -> list[dict]:
+    base = datetime.fromisoformat(start.replace("Z", "+00:00"))
     return [
         {
             "interval_start": (base + timedelta(minutes=30 * i)).strftime(
@@ -140,7 +140,7 @@ def test_bill_cost_penny_math():
     assert b["unit_cost_pence"] == 60
     assert b["standing_charge_pence"] == 0
     assert b["subtotal_ex_vat_pence"] == 60
-    assert b["vat_5pct_pence"] == 3
+    assert b["vat_pence"] == 3
     assert b["total_inc_vat_pence"] == 63
     assert b["total_gbp"] == 0.63
     assert b["sc_source"] is None
@@ -171,7 +171,7 @@ def test_bill_cost_standing_charge_and_vat():
     assert b["standing_charge_pence"] == 1395
     assert b["sc_source"] == "api"
     assert b["subtotal_ex_vat_pence"] == 1405
-    assert b["vat_5pct_pence"] == 70
+    assert b["vat_pence"] == 70
     assert b["total_inc_vat_pence"] == 1475
     assert b["total_gbp"] == 14.75
 
@@ -405,3 +405,118 @@ def test_normalise_period_rejects_bad_input_locally():
         shaping.normalise_period("2026-08-02T00:00:00Z", "2026-08-01T00:00:00Z")
     with pytest.raises(ValueError, match="required"):
         shaping.normalise_period("", "2026-08-02T00:00:00Z")
+
+
+# --- VAT calendar (domestic electricity zero-rated 1 Oct 2026 - 31 Mar 2027) --
+
+def _tou_rates_zero_rated(day: str = "2026-11-10"):
+    """A synthetic three-band time-of-use day inside the zero-rate window.
+
+    Published as the feed does for that window: inc == exc.
+    """
+    windows = [("00:00", "07:00", 20.0), ("07:00", "16:00", 30.0),
+               ("16:00", "19:00", 40.0), ("19:00", "24:00", 30.0)]
+    rows = []
+    for a, b, v in windows:
+        vt = f"{day}T{b}:00Z" if b != "24:00" else "2026-11-11T00:00:00Z"
+        rows.append({"valid_from": f"{day}T{a}:00Z", "valid_to": vt,
+                     "value_exc_vat": v, "value_inc_vat": v, "payment_method": None})
+    return rows
+
+
+_ZERO_RATED_SC = [{"valid_from": "2026-10-01T00:00:00Z", "valid_to": None,
+                   "value_exc_vat": 50.0, "value_inc_vat": 50.0,
+                   "payment_method": None}]
+
+
+def test_vat_rate_calendar_boundaries():
+    d = shaping.date
+    assert shaping.vat_rate("electricity", d(2026, 9, 30)) == shaping.Decimal("0.05")
+    assert shaping.vat_rate("electricity", d(2026, 10, 1)) == 0
+    assert shaping.vat_rate("electricity", d(2027, 3, 31)) == 0
+    assert shaping.vat_rate("electricity", d(2027, 4, 1)) == shaping.Decimal("0.05")
+    assert shaping.vat_rate("gas", d(2026, 11, 27)) == shaping.Decimal("0.05")
+    # 1 Oct starts at UK-local midnight, i.e. 23:00 UTC on 30 Sep (BST).
+    t = datetime(2026, 9, 30, 23, 0, tzinfo=timezone.utc)
+    assert shaping.vat_rate_at("electricity", t) == 0
+    assert shaping.vat_rate_at("electricity", t - timedelta(seconds=1)) == shaping.Decimal("0.05")
+
+
+def test_bill_cost_no_vat_on_zero_rated_electricity():
+    """Regression: zero-rated electricity was billed 5% VAT on top of its prices."""
+    rows = _kwh_rows([1.0] * 48, start="2026-11-10T00:00:00Z")
+    b = shaping.bill_cost(rows, _tou_rates_zero_rated(),
+                          "2026-11-10T00:00:00Z", "2026-11-11T00:00:00Z",
+                          "DIRECT_DEBIT", _ZERO_RATED_SC, "electricity")
+    # Half-hours x 1 kWh: 14 @ 20p + 18 @ 30p + 6 @ 40p + 10 @ 30p = 1360p
+    assert b["unit_cost_pence"] == 1360
+    assert b["standing_charge_pence"] == 50
+    assert b["vat_pence"] == 0
+    assert b["vat_rate_pct"] == 0.0
+    assert b["total_inc_vat_pence"] == b["subtotal_ex_vat_pence"] == 1410
+    assert b["vat_segments"] is None
+    # inc == exc is correct for this date, so nothing to flag.
+    assert not any("statutory" in n for n in b["notes"])
+
+
+def test_bill_cost_gas_keeps_5pct_vat_during_electricity_relief():
+    b = shaping.bill_cost(_kwh_rows([10.0], start="2026-11-10T00:00:00Z"),
+                          [_rate(6.0, valid_from="2026-10-01T00:00:00Z")],
+                          "2026-11-10T00:00:00Z", "2026-11-11T00:00:00Z",
+                          None, [], "gas")
+    assert b["subtotal_ex_vat_pence"] == 60
+    assert b["vat_pence"] == 3
+    assert b["vat_rate_pct"] == 5.0
+
+
+def test_bill_cost_splits_vat_at_the_change():
+    # 30 Sep and 1 Oct (UK local, BST): 23:00Z on 29 Sep -> 23:00Z on 1 Oct.
+    rows = _kwh_rows([1.0] * 96, start="2026-09-29T23:00:00Z")
+    b = shaping.bill_cost(rows, [_rate(20.0, valid_from="2026-09-01T00:00:00Z")],
+                          "2026-09-29T23:00:00Z", "2026-10-01T23:00:00Z",
+                          None, [_sc(50.0, valid_from="2026-09-01T00:00:00Z")],
+                          "electricity")
+    seg = b["vat_segments"]
+    assert [s["vat_rate_pct"] for s in seg] == [5.0, 0.0]
+    assert seg[0]["to"] == "2026-09-30T23:00:00Z"
+    # Each day: 48 kWh x 20p = 960p + 50p SC = 1010p
+    assert [s["subtotal_ex_vat_pence"] for s in seg] == [1010, 1010]
+    assert [s["vat_pence"] for s in seg] == [50, 0]  # round(50.5) half-even = 50
+    assert b["vat_pence"] == 50
+    assert b["vat_rate_pct"] is None
+    assert b["total_inc_vat_pence"] == 2070
+
+
+def test_bill_cost_vat_returns_after_relief_ends():
+    b = shaping.bill_cost(_kwh_rows([1.0], start="2027-04-01T12:00:00Z"),
+                          [_rate(20.0, valid_from="2027-01-01T00:00:00Z")],
+                          "2027-04-01T12:00:00Z", "2027-04-01T12:30:00Z",
+                          None, [], "electricity")
+    assert b["vat_pence"] == 1
+    assert b["vat_rate_pct"] == 5.0
+
+
+def test_bill_cost_uses_statutory_vat_when_feed_was_restated_in_place():
+    """Octopus restated open-ended records on 1 Oct 2026 with inc == exc back to
+    their start dates. An August period must still carry 5%, and say why."""
+    restated = [{"valid_from": "2026-07-05T00:00:00Z", "valid_to": None,
+                 "value_exc_vat": 20.0, "value_inc_vat": 20.0,
+                 "payment_method": None}]
+    b = shaping.bill_cost(_kwh_rows([1.0, 2.0]), restated,
+                          "2026-08-01T00:00:00Z", "2026-08-02T00:00:00Z",
+                          None, [], "electricity")
+    assert b["vat_pence"] == 3
+    assert any("0.0% where 5% applies" in n for n in b["notes"])
+
+
+def test_standing_charge_inc_vat_follows_the_calendar():
+    # Zero-rated electricity: the inc-VAT standing charge equals the exc one.
+    inc, _note, src = shaping.sc_pence_inc_vat_for_period(
+        _ZERO_RATED_SC, "2026-11-10T00:00:00Z", "2026-11-11T00:00:00Z", None, "electricity")
+    assert src == "api"
+    assert inc == shaping.Decimal("50")
+    # Gas on the same day still carries 5%.
+    inc_gas, _n, _s = shaping.sc_pence_inc_vat_for_period(
+        [_sc(30.0, valid_from="2026-10-01T00:00:00Z")],
+        "2026-11-10T00:00:00Z", "2026-11-11T00:00:00Z", None, "gas")
+    assert inc_gas == shaping.Decimal("31.5")

@@ -492,7 +492,8 @@ def test_calculate_cost_penny_breakdown(monkeypatch):
         "unit_cost": 60,
         "standing_charge": 1395,
         "subtotal_ex_vat": 1455,
-        "vat_5pct": 73,
+        "vat": 73,
+        "vat_rate_pct": 5.0,
         "total_inc_vat": 1528,
     }
     assert out["total_gbp"] == 15.28
@@ -585,7 +586,8 @@ def test_calculate_cost_gas(monkeypatch):
         "unit_cost": 30,
         "standing_charge": 1240,
         "subtotal_ex_vat": 1270,
-        "vat_5pct": 64,
+        "vat": 64,
+        "vat_rate_pct": 5.0,
         "total_inc_vat": 1334,
     }
     assert out["total_gbp"] == 13.34

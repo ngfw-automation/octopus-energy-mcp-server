@@ -67,7 +67,7 @@ Base URL: `https://api.octopus.energy/v1/`. All responses are JSON with a `{coun
 
 **Units:** Electricity always kWh (to 0.001 kWh; billing rounds to 0.01 kWh using banker's/unbiased rounding, where numbers ending in 5 round to the nearest even). Gas: **SMETS1 returns kWh; SMETS2 returns m³** and must be converted to kWh via `kWh = m³ × calorific_value × 1.02264 / 3.6` (calorific value ≈ 39–40 MJ/m³, i.e. roughly ~11 kWh per m³ with the standard volume-correction factor; a coarse rule of thumb is ~10–11 kWh per m³).
 
-**Rate feed formats:** Each rate row has `value_exc_vat`, `value_inc_vat`, `valid_from`, `valid_to` (null `valid_to` = still active). Octopus recommends billing using `value_exc_vat` then applying VAT (5% domestic) at the end to match their rounding: multiply rounded consumption (0.01 kWh) by the exc-VAT price, round the half-hourly cost, sum, add standing charge, then apply 5% VAT.
+**Rate feed formats:** Each rate row has `value_exc_vat`, `value_inc_vat`, `valid_from`, `valid_to` (null `valid_to` = still active). Octopus recommends billing using `value_exc_vat` then applying VAT (domestic rate: 5%, but 0% on electricity 1 Oct 2026 – 31 Mar 2027, during which the feed publishes value_inc_vat == value_exc_vat) at the end to match their rounding: multiply rounded consumption (0.01 kWh) by the exc-VAT price, round the half-hourly cost, sum, add standing charge, then apply VAT at the rate for the supply date.
 
 ### 1.3 Tariff-specific behaviour
 
